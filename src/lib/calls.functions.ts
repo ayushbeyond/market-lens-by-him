@@ -55,12 +55,16 @@ export const getCallContent = createServerFn({ method: "POST" })
     );
 
     const db = await adminClient();
-    const { data: pub } = await db
+    const { data: pub, error } = await db
       .from("calls")
       .select("*")
       .eq("id", data.callId)
       .in("state", ["live", "closed"])
       .maybeSingle();
+    if (error) {
+      console.error("getCallContent", error);
+      throw new Error("Could not load this call.");
+    }
     if (!pub) return null;
 
     const publicCall = mapPublic(pub) as PublicCall;
@@ -72,6 +76,5 @@ export const getCallContent = createServerFn({ method: "POST" })
     const owns = await hasVerifiedPurchase(data.callId, accessToken);
     if (!owns) return publicCall;
 
-    const { data: row } = await db.from("calls").select("*").eq("id", data.callId).maybeSingle();
-    return row ? (mapFull(row) as PublicCall) : publicCall;
+    return mapFull(pub) as PublicCall;
   });

@@ -182,12 +182,17 @@ export function mapFull(row: Row): FullCall {
 /** True when the access token is a paid purchase for this exact call. */
 export async function hasVerifiedPurchase(callId: string, accessToken: string) {
   const db = await adminClient();
-  const { data } = await db
+  const { data, error } = await db
     .from("purchases")
     .select("id")
     .eq("call_id", callId)
     .eq("access_token", accessToken)
     .eq("status", "paid")
     .maybeSingle();
+  // A failed lookup is not "no purchase": surface it so the buyer can retry.
+  if (error) {
+    console.error("hasVerifiedPurchase", error);
+    throw new Error("Could not check your purchase right now.");
+  }
   return Boolean(data);
 }

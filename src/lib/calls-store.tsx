@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -36,11 +37,25 @@ interface CallsContextValue {
   relistCall: (id: string) => Promise<void>;
   deleteCall: (id: string) => Promise<void>;
   unlock: (id: string, accessToken?: string) => Promise<FullCall | PublicCall | null>;
+  /** Reloads a sheet this browser already paid for. Resolves false when it has no purchase. */
+  restore: (id: string) => Promise<boolean>;
+  /** Calls whose paid sheet is actually loaded, not merely remembered as bought. */
   unlocked: string[];
+  /** False until the first list of calls has arrived. */
+  loaded: boolean;
 }
 
 const CallsContext = createContext<CallsContextValue | null>(null);
 const UNLOCK_KEY = "ml.unlocked.v2";
+
+function rememberedUnlocks(): string[] {
+  try {
+    const ids: unknown = JSON.parse(window.localStorage.getItem(UNLOCK_KEY) ?? "[]");
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
 
 function toStockCall(c: PublicCall): StockCall {
   return {
@@ -142,25 +157,42 @@ export function CallsProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
   const isAdminRoute = location.pathname.startsWith("/admin");
 
-  const [calls, setCalls] = useState<StockCall[]>([]);
-  const [unlocked, setUnlocked] = useState<string[]>([]);
+  const [listedCalls, setCalls] = useState<StockCall[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  // Paid sheets returned by the server, kept apart from the public list. The
+  // list is re-fetched every 30s with paid fields withheld, so storing a paid
+  // sheet inside it would blank the company and levels on the next refresh.
+  const [paidSheets, setPaidSheets] = useState<Record<string, StockCall>>({});
+  const pendingRestores = useRef(new Map<string, Promise<boolean>>());
+
+  const calls = useMemo(
+    () =>
+      isAdminRoute
+        ? listedCalls
+        : listedCalls.map((c) => {
+            const sheet = paidSheets[c.id];
+            // Closed and free calls arrive complete, so the list wins for those.
+            return sheet && c.access === "paid" && c.status === "live"
+              ? { ...sheet, access: c.access, price: c.price }
+              : c;
+          }),
+    [listedCalls, paidSheets, isAdminRoute],
+  );
+  const unlocked = useMemo(() => Object.keys(paidSheets), [paidSheets]);
 
   const refreshPublic = useCallback(async () => {
     const next = await fetchCalls();
     setCalls(next.map(toStockCall));
+    setLoaded(true);
   }, [fetchCalls]);
 
   const refreshAdmin = useCallback(async () => {
     const next = await fetchAdminCalls();
     setCalls(next.map(toAdminStockCall));
+    setLoaded(true);
   }, [fetchAdminCalls]);
 
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(UNLOCK_KEY);
-      if (raw) setUnlocked(JSON.parse(raw) as string[]);
-    } catch {}
-
     if (isAdminRoute) return;
 
     void refreshPublic().catch((err) => console.error("calls refresh", err));
@@ -171,10 +203,35 @@ export function CallsProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(timer);
   }, [refreshPublic, isAdminRoute]);
 
-  const persistUnlock = useCallback((next: string[]) => {
-    setUnlocked(next);
-    try { window.localStorage.setItem(UNLOCK_KEY, JSON.stringify(next)); } catch {}
+  const storePaidSheet = useCallback((full: PublicCall) => {
+    setPaidSheets((prev) => ({ ...prev, [full.id]: toStockCall(full) }));
+    const ids = rememberedUnlocks();
+    if (ids.includes(full.id)) return;
+    try { window.localStorage.setItem(UNLOCK_KEY, JSON.stringify([...ids, full.id])); } catch {}
   }, []);
+
+  const restore = useCallback((id: string) => {
+    const pending = pendingRestores.current.get(id);
+    if (pending) return pending;
+    const request = fetchContent({ data: { callId: id } })
+      .then((full) => {
+        if (!full || full.locked) return false;
+        storePaidSheet(full);
+        return true;
+      })
+      .finally(() => pendingRestores.current.delete(id));
+    pendingRestores.current.set(id, request);
+    return request;
+  }, [fetchContent, storePaidSheet]);
+
+  // After a reload, bring back the sheets bought in this browser. The server
+  // still decides access from the signed purchase cookie.
+  useEffect(() => {
+    if (isAdminRoute) return;
+    for (const id of rememberedUnlocks()) {
+      void restore(id).catch((err) => console.error("restore paid call", err));
+    }
+  }, [isAdminRoute, restore]);
 
   const createCall = useCallback(async (call: StockCall) => {
     const result = await saveCall({ data: { values: toInput(call) } });
@@ -232,20 +289,29 @@ export function CallsProvider({ children }: { children: ReactNode }) {
   }, [duplicate, refreshAdmin]);
 
   const unlock = useCallback(async (id: string, accessToken?: string) => {
-    // Do not mark the call unlocked or navigate until the server has returned
-    // the paid sheet. Passing the verified token directly avoids a race between
-    // the payment response, the customer session cookie, and the call fetch.
-    const full = await fetchContent({ data: { callId: id, accessToken } });
-    if (!full) throw new Error("Payment was verified, but the full call could not be loaded. Please try opening the call again.");
-    setCalls((prev) => prev.map((c) => c.id === id ? toStockCall(full) : c));
-    const next = unlocked.includes(id) ? unlocked : [...unlocked, id];
-    persistUnlock(next);
-    return full;
-  }, [fetchContent, persistUnlock, unlocked]);
+    // Never report success until the server has returned the real paid sheet.
+    // A locked teaser here means access was not confirmed. The payment is
+    // already taken at this point, so retry brief failures.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+      try {
+        const full = await fetchContent({ data: { callId: id, accessToken } });
+        if (full && !full.locked) {
+          storePaidSheet(full);
+          return full;
+        }
+      } catch (err) {
+        console.error("unlock paid call", err);
+      }
+    }
+    throw new Error("Payment was verified, but the full call could not be loaded.");
+  }, [fetchContent, storePaidSheet]);
 
   const value = useMemo(() => ({
     calls,
     unlocked,
+    loaded,
+    restore,
     getCall: (id: string) => calls.find((c) => c.id === id),
     refreshAdmin,
     createCall,
@@ -257,7 +323,7 @@ export function CallsProvider({ children }: { children: ReactNode }) {
     deleteCall,
     duplicateCall,
     unlock,
-  }), [calls, unlocked, refreshAdmin, createCall, updateCall, closeCall, archiveCall, publishCall, relistCall, deleteCall, duplicateCall, unlock]);
+  }), [calls, unlocked, loaded, restore, refreshAdmin, createCall, updateCall, closeCall, archiveCall, publishCall, relistCall, deleteCall, duplicateCall, unlock]);
 
   return <CallsContext.Provider value={value}>{children}</CallsContext.Provider>;
 }

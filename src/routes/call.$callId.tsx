@@ -1,4 +1,5 @@
 import { createFileRoute, Link, useParams } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
 import { ArrowLeft, Check, Lock, Printer } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { ResearchNote } from "@/components/research-note";
@@ -29,22 +30,63 @@ export const Route = createFileRoute("/call/$callId")({
 
 function CallDetail() {
   const { callId } = useParams({ from: "/call/$callId" });
-  const { getCall, unlocked } = useCalls();
+  const { getCall, unlocked, restore, loaded } = useCalls();
   const call = getCall(callId);
+  const closed = call !== undefined && call.status !== "live";
+  const locked =
+    call !== undefined && call.access === "paid" && !closed && !unlocked.includes(call.id);
+  const [access, setAccess] = useState<"checking" | "none" | "failed">("checking");
+  const [attempt, setAttempt] = useState(0);
+
+  // Ask the server before showing the paywall: a returning buyer still holds
+  // the purchase cookie even though the sheet is not in memory yet.
+  useEffect(() => {
+    if (!locked) return;
+    let active = true;
+    setAccess("checking");
+    restore(callId)
+      .then((owned) => active && !owned && setAccess("none"))
+      .catch(() => active && setAccess("failed"));
+    return () => {
+      active = false;
+    };
+  }, [callId, locked, restore, attempt]);
 
   if (!call) {
     return (
       <AppShell>
         <p className="py-24 text-center text-sm text-muted-foreground">
-          This call no longer exists.
+          {loaded ? "This call no longer exists." : "Loading this call…"}
         </p>
       </AppShell>
     );
   }
 
-  const closed = call.status !== "live";
-  const locked = call.access === "paid" && !closed && !unlocked.includes(call.id);
-
+  if (locked && access === "checking") {
+    return (
+      <AppShell>
+        <p className="py-24 text-center text-sm text-muted-foreground">Opening your call sheet…</p>
+      </AppShell>
+    );
+  }
+  if (locked && access === "failed") {
+    return (
+      <AppShell>
+        <div className="py-24 text-center">
+          <p className="text-sm text-muted-foreground">
+            We could not load this call sheet. If you have already paid, please do not pay again.
+          </p>
+          <button
+            type="button"
+            onClick={() => setAttempt((n) => n + 1)}
+            className="btn-blue sheen mt-5 rounded-xl px-5 py-3 text-[11px] font-bold uppercase tracking-[0.16em]"
+          >
+            Try again
+          </button>
+        </div>
+      </AppShell>
+    );
+  }
   if (locked) return <LockedSheet call={call} />;
 
   return (

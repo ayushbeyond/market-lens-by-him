@@ -48,9 +48,10 @@ function Checkout() {
   const verifyPayment = useServerFn(confirmPayment);
   const navigate = useNavigate();
   const call = getCall(callId);
-  const [state, setState] = useState<"idle" | "paying" | "done">(
-    call && unlocked.includes(call.id) ? "done" : "idle",
-  );
+  const [state, setState] = useState<"idle" | "paying" | "done">("idle");
+  // Paid, but the sheet did not load. Offer to open it, never to pay again.
+  const [paid, setPaid] = useState(false);
+  const owned = paid || unlocked.includes(callId);
   const [error, setError] = useState<string | null>(null);
 
   if (!call) {
@@ -110,6 +111,7 @@ function Checkout() {
             // Wait for the verified paid sheet to load before navigating.
             // This prevents the customer from briefly (or incorrectly) seeing
             // the locked teaser after a successful payment.
+            setPaid(true);
             await unlock(call.id, verified.accessToken);
             setState("done");
             await navigate({ to: "/call/$callId", params: { callId: call.id } });
@@ -327,6 +329,14 @@ function Checkout() {
               >
                 <Eye className="h-4 w-4" /> Open free call
               </Link>
+            ) : owned && state !== "paying" ? (
+              <Link
+                to="/call/$callId"
+                params={{ callId: call.id }}
+                className="btn-blue sheen mt-6 flex w-full items-center justify-center gap-2 rounded-2xl py-4 text-[12px] font-bold uppercase tracking-[0.18em]"
+              >
+                <Eye className="h-4 w-4" /> Open your call
+              </Link>
             ) : state === "done" ? (
               <div className="mt-6 flex items-center justify-center gap-2 rounded-2xl border border-bull/35 bg-bull/10 px-4 py-4 text-sm font-bold text-bull">
                 <BadgeCheck className="h-4 w-4" /> Payment successful — opening your call
@@ -378,7 +388,7 @@ function Checkout() {
       <div className="h-24 lg:hidden" />
 
       {/* ── Mobile sticky purchase bar ───────────────────────── */}
-      {call.access !== "free" && state !== "done" && (
+      {call.access !== "free" && !owned && state !== "done" && (
         <div className="pay-bar fixed inset-x-0 bottom-0 z-40 lg:hidden">
           <div className="flex items-center justify-between gap-4 px-4 py-3">
             <div>
